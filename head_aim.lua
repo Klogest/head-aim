@@ -14,10 +14,14 @@ local localPlayer = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 local connections = {}
 local espObjects = {}
+local hitboxObjects = {}
 
 local MIN_FOV = 40
 local MAX_FOV = 500
 local FOV_STEP = 10
+local MIN_HEAD_SCALE = 1
+local MAX_HEAD_SCALE = 10
+local HEAD_SCALE_STEP = 0.5
 
 local config = {
 	FovRadius = 150,
@@ -26,12 +30,15 @@ local config = {
 	FriendlyFire = false,
 	Esp = false,
 	EspNames = true,
+	HitboxExpand = false,
+	HeadScale = 3,
 }
 
 local aiming = false
 local cleanedUp = false
 local aimKey = Enum.KeyCode.E
 local waitingForKey = false
+local lastHitboxUpdate = 0
 local drawingSupported = Drawing ~= nil and Drawing.new ~= nil
 local previousMouseBehavior = Enum.MouseBehavior.Default
 local previousMouseIconEnabled = true
@@ -65,7 +72,7 @@ local main = Instance.new("Frame")
 main.Name = "Menu"
 main.AnchorPoint = Vector2.new(0.5, 0.5)
 main.Position = UDim2.fromScale(0.5, 0.5)
-main.Size = UDim2.fromOffset(370, 400)
+main.Size = UDim2.fromOffset(370, 480)
 main.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
 main.BorderSizePixel = 0
 main.Active = true
@@ -190,11 +197,39 @@ createToggle("WallCheck", "Проверка стен", 140, "WallCheck")
 createToggle("FriendlyFire", "Friendly Fire (по своим)", 180, "FriendlyFire")
 createToggle("Esp", "ESP игроков", 220, "Esp")
 createToggle("EspNames", "Имена и дистанция ESP", 260, "EspNames")
+createToggle("HitboxExpand", "Расширение хитбокса головы", 300, "HitboxExpand")
 
-createText("AimKeyLabel", "Клавиша аима", UDim2.fromOffset(20, 300), UDim2.fromOffset(220, 30))
-local aimKeyButton = createButton("AimKey", aimKey.Name, UDim2.fromOffset(245, 300), UDim2.fromOffset(105, 30))
+createText("HeadScaleLabel", "Размер головы (x)", UDim2.fromOffset(20, 340), UDim2.fromOffset(150, 32))
+local headMinusButton = createButton("HeadMinus", "-", UDim2.fromOffset(175, 340), UDim2.fromOffset(38, 32))
+local headPlusButton = createButton("HeadPlus", "+", UDim2.fromOffset(312, 340), UDim2.fromOffset(38, 32))
 
-local hint = createText("Hint", "", UDim2.fromOffset(20, 345), UDim2.fromOffset(330, 40), 13)
+local headScaleInput = Instance.new("TextBox")
+headScaleInput.Name = "HeadScaleInput"
+headScaleInput.Position = UDim2.fromOffset(220, 340)
+headScaleInput.Size = UDim2.fromOffset(85, 32)
+headScaleInput.BackgroundColor3 = Color3.fromRGB(42, 46, 56)
+headScaleInput.BorderSizePixel = 0
+headScaleInput.Text = string.format("%.1f", config.HeadScale)
+headScaleInput.TextColor3 = Color3.fromRGB(255, 255, 255)
+headScaleInput.Font = Enum.Font.GothamMedium
+headScaleInput.TextSize = 15
+headScaleInput.ClearTextOnFocus = false
+headScaleInput.ZIndex = 11
+headScaleInput.Parent = main
+
+local headScaleCorner = Instance.new("UICorner")
+headScaleCorner.CornerRadius = UDim.new(0, 5)
+headScaleCorner.Parent = headScaleInput
+
+local function setHeadScale(value)
+	config.HeadScale = math.clamp(tonumber(value) or config.HeadScale, MIN_HEAD_SCALE, MAX_HEAD_SCALE)
+	headScaleInput.Text = string.format("%.1f", config.HeadScale)
+end
+
+createText("AimKeyLabel", "Клавиша аима", UDim2.fromOffset(20, 380), UDim2.fromOffset(220, 30))
+local aimKeyButton = createButton("AimKey", aimKey.Name, UDim2.fromOffset(245, 380), UDim2.fromOffset(105, 30))
+
+local hint = createText("Hint", "", UDim2.fromOffset(20, 425), UDim2.fromOffset(330, 40), 13)
 hint.TextColor3 = Color3.fromRGB(155, 160, 175)
 hint.TextYAlignment = Enum.TextYAlignment.Top
 
@@ -276,6 +311,41 @@ local function clearEsp(otherPlayer)
 	espObjects[otherPlayer] = nil
 end
 
+local function getCharacterBounds(character)
+	local boundingCFrame, boundingSize = character:GetBoundingBox()
+	local minX, minY = math.huge, math.huge
+	local maxX, maxY = -math.huge, -math.huge
+	local anyPointInFront = false
+
+	for _, x in ipairs({-0.5, 0.5}) do
+		for _, y in ipairs({-0.5, 0.5}) do
+			for _, z in ipairs({-0.5, 0.5}) do
+				local worldPoint = boundingCFrame:PointToWorldSpace(Vector3.new(
+					boundingSize.X * x,
+					boundingSize.Y * y,
+					boundingSize.Z * z
+				))
+				local screenPoint = camera:WorldToViewportPoint(worldPoint)
+
+				if screenPoint.Z > 0 then
+					anyPointInFront = true
+					minX = math.min(minX, screenPoint.X)
+					minY = math.min(minY, screenPoint.Y)
+					maxX = math.max(maxX, screenPoint.X)
+					maxY = math.max(maxY, screenPoint.Y)
+				end
+			end
+		end
+	end
+
+	local viewport = camera.ViewportSize
+	if not anyPointInFront or maxX < 0 or minX > viewport.X or maxY < 0 or minY > viewport.Y then
+		return nil
+	end
+
+	return minX, minY, maxX - minX, maxY - minY
+end
+
 local function updateEsp()
 	if not drawingSupported then
 		return
@@ -321,21 +391,21 @@ local function updateEsp()
 				espObjects[otherPlayer] = objects
 			end
 
-			local topPosition, topOnScreen = camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.7, 0))
-			local bottomPosition = camera:WorldToViewportPoint(rootPart.Position - Vector3.new(0, 3, 0))
-			local height = math.abs(bottomPosition.Y - topPosition.Y)
-			local width = height * 0.55
-			local onScreen = topOnScreen and topPosition.Z > 0 and height > 5
+			local x, y, width, height = getCharacterBounds(character)
+			local onScreen = x ~= nil and width > 2 and height > 5
 
-			objects.Box.Size = Vector2.new(width, height)
-			objects.Box.Position = Vector2.new(topPosition.X - width / 2, topPosition.Y)
-			objects.Box.Color = isSameTeam(otherPlayer) and Color3.fromRGB(255, 190, 60) or Color3.fromRGB(255, 65, 65)
+			if onScreen then
+				objects.Box.Size = Vector2.new(width, height)
+				objects.Box.Position = Vector2.new(x, y)
+				objects.Box.Color = isSameTeam(otherPlayer) and Color3.fromRGB(255, 190, 60) or Color3.fromRGB(255, 65, 65)
+
+				local localRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+				local distance = localRoot and (rootPart.Position - localRoot.Position).Magnitude or 0
+				objects.Name.Text = string.format("%s [%d]", otherPlayer.DisplayName, math.floor(distance))
+				objects.Name.Position = Vector2.new(x + width / 2, y - 19)
+			end
+
 			objects.Box.Visible = onScreen
-
-			local localRoot = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
-			local distance = localRoot and (rootPart.Position - localRoot.Position).Magnitude or 0
-			objects.Name.Text = string.format("%s [%d]", otherPlayer.DisplayName, math.floor(distance))
-			objects.Name.Position = Vector2.new(topPosition.X, topPosition.Y - 19)
 			objects.Name.Visible = onScreen and config.EspNames
 		else
 			clearEsp(otherPlayer)
@@ -345,6 +415,60 @@ local function updateEsp()
 	for otherPlayer in pairs(espObjects) do
 		if otherPlayer.Parent ~= Players then
 			clearEsp(otherPlayer)
+		end
+	end
+end
+
+local function clearHitbox(otherPlayer)
+	local objects = hitboxObjects[otherPlayer]
+	if not objects then
+		return
+	end
+
+	local head = objects.Head
+	if head and head.Parent then
+		head.Size = objects.Size
+		head.Transparency = objects.Transparency
+		head.CanCollide = objects.CanCollide
+	end
+	hitboxObjects[otherPlayer] = nil
+end
+
+local function updateHitboxes()
+	for _, otherPlayer in ipairs(Players:GetPlayers()) do
+		local character = otherPlayer.Character
+		local head = character and character:FindFirstChild("Head")
+		local shouldExpand = config.HitboxExpand
+			and config.HeadScale > 1
+			and otherPlayer ~= localPlayer
+			and (config.FriendlyFire or not isSameTeam(otherPlayer))
+			and head
+			and head:IsA("BasePart")
+
+		if shouldExpand then
+			local objects = hitboxObjects[otherPlayer]
+			if not objects or objects.Head ~= head then
+				clearHitbox(otherPlayer)
+				objects = {
+					Head = head,
+					Size = head.Size,
+					Transparency = head.Transparency,
+					CanCollide = head.CanCollide,
+				}
+				hitboxObjects[otherPlayer] = objects
+			end
+
+			head.Size = objects.Size * config.HeadScale
+			head.Transparency = math.max(objects.Transparency, 0.5)
+			head.CanCollide = false
+		else
+			clearHitbox(otherPlayer)
+		end
+	end
+
+	for otherPlayer in pairs(hitboxObjects) do
+		if otherPlayer.Parent ~= Players then
+			clearHitbox(otherPlayer)
 		end
 	end
 end
@@ -376,6 +500,9 @@ local function cleanup()
 	for otherPlayer in pairs(espObjects) do
 		clearEsp(otherPlayer)
 	end
+	for otherPlayer in pairs(hitboxObjects) do
+		clearHitbox(otherPlayer)
+	end
 	screenGui:Destroy()
 
 	if environment.HeadAim and environment.HeadAim.Gui == screenGui then
@@ -393,6 +520,18 @@ end))
 
 table.insert(connections, fovInput.FocusLost:Connect(function()
 	setFovRadius(fovInput.Text)
+end))
+
+table.insert(connections, headMinusButton.MouseButton1Click:Connect(function()
+	setHeadScale(config.HeadScale - HEAD_SCALE_STEP)
+end))
+
+table.insert(connections, headPlusButton.MouseButton1Click:Connect(function()
+	setHeadScale(config.HeadScale + HEAD_SCALE_STEP)
+end))
+
+table.insert(connections, headScaleInput.FocusLost:Connect(function()
+	setHeadScale(headScaleInput.Text)
 end))
 
 table.insert(connections, aimKeyButton.MouseButton1Click:Connect(function()
@@ -437,7 +576,10 @@ table.insert(connections, UserInputService.InputEnded:Connect(function(input)
 	end
 end))
 
-table.insert(connections, Players.PlayerRemoving:Connect(clearEsp))
+table.insert(connections, Players.PlayerRemoving:Connect(function(otherPlayer)
+	clearEsp(otherPlayer)
+	clearHitbox(otherPlayer)
+end))
 
 table.insert(connections, RunService.RenderStepped:Connect(function()
 	camera = workspace.CurrentCamera
@@ -459,6 +601,12 @@ table.insert(connections, RunService.RenderStepped:Connect(function()
 	end
 
 	updateEsp()
+
+	local now = os.clock()
+	if now - lastHitboxUpdate >= 0.1 then
+		lastHitboxUpdate = now
+		updateHitboxes()
+	end
 end))
 
 environment.HeadAim = {
